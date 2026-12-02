@@ -1,7 +1,11 @@
 name: archive
+run-name: ${{ inputs.label || 'archive' }}
 on:
   workflow_dispatch:
     inputs:
+      label:
+        type: string
+        required: false
       jobs:
         required: true
         type: string
