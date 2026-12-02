@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common
 
 REPO = "gordey1gog-a11y/rassvet-data"
-PATTERN = re.compile(r"^(\w+USDT)_(L[13])_(\d{4}-\d\d-\d\d)_(\d{4}-\d\d-\d\d)_(\d+)_(\d+)_(\d{4}(?:\d{2})?)_(data|1s|5s|15s|30s|1m)\.parquet$")
+PATTERN = re.compile(r"^(\w+USDT)_(L[13])_(\d{4}-\d\d-\d\d)_(\d{4}-\d\d-\d\d)_(\d+)_(\d+)_(\d{4}(?:\d{2})?)_(data|1s|5s|15s|30s|1m|messages_only)\.parquet$")
 SEED = b"RASSVET Night DATA 20261202 A16 independent verification"
 DAY = timedelta(days=1)
 AUDIT = {}
@@ -92,8 +92,12 @@ def inventory(symbol):
             months=[date(int(period),i,1) for i in range(1,13)]
         ident="_".join((sym,layer,begin,end,run,attempt))
         manifest=all_assets.get("manifest_"+ident+".csv")
-        if not manifest:continue
-        manifest=dict(manifest,gap_asset=all_assets.get("gaps_"+ident+".csv"))
+        if manifest:
+            manifest=dict(manifest,gap_asset=all_assets.get("gaps_"+ident+".csv"))
+        elif layer=="L3" and re.fullmatch(r"sha256:[0-9a-f]{64}",asset.get("digest") or ""):
+            manifest={"name":"manifest_"+ident+".csv","month_only":True}
+        else:
+            continue
         for start in months:
             if month_end(start)>common.SEAL or begin>str(start) or end<str(month_end(start)):
                 continue
@@ -102,6 +106,10 @@ def inventory(symbol):
     for (start,layer,begin,end,run,attempt), freqs in sorted(units.items()):
         required = {"data"} if layer=="L1" else {"1s","5s","15s","30s","1m"}
         if required.issubset(freqs):
+            previous=selected[start].get(layer)
+            # Favor a manifested cohort; never mix frequencies from separate attempts.
+            if previous and next(iter(freqs.values()))[1].get("month_only") and not next(iter(previous.values()))[1].get("month_only"):
+                continue
             selected[start][layer]=freqs
     return selected
 
@@ -129,6 +137,22 @@ def checked_get(asset, dest, day, expected_sha=None):
 def archive_days_present(freqs, d, temp, cache):
     # A year-level L1 file can contain a partial first or last month.
     _,manifest=next(iter(freqs.values()))
+    if manifest.get("month_only"):
+        # A complete dense minute index proves daily presence for THIS month.
+        # Full semantic agreement still requires the separate raw-archive check.
+        path=materialize(freqs,d,temp,{"1m"})["1m"]
+        try:
+            common.guard(month_end(d))
+            with duckdb.connect() as con:
+                rows,distinct,aligned,lo,hi=con.execute(
+                    "select count(*),count(distinct ts),count(*) filter(where ts%60000=0),min(ts),max(ts) from read_parquet(?)",
+                    [str(path)]).fetchone()
+            if hi is None:return False
+            common.guard(hi)
+            count=month_end(d).day*1440
+            return rows==distinct==aligned==count and lo==utc_ms(d) and hi==utc_ms(month_end(d)+DAY)-60000
+        finally:
+            path.unlink()
     item=manifest.get("gap_asset")
     if item is None:return False
     name=item["name"]
@@ -145,6 +169,17 @@ def materialize(freqs, d, temp, only=None):
     manifests={}
     for freq,(asset,manifest) in freqs.items():
         if only and freq not in only:
+            continue
+        if manifest.get("month_only"):
+            digest=asset.get("digest") or ""
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}",digest):
+                raise ValueError("unmanifested asset lacks a GitHub SHA-256")
+            path=temp/asset["name"]
+            checked_get(asset,path,month_end(d),digest[7:])
+            AUDIT.setdefault("month_only_evidence",{})[asset["name"]]={
+                "url":asset["browser_download_url"],"github_sha256":digest[7:],
+                "month":str(d)[:7],"unit_manifest":"MISSING","unit_coverage":"UNVERIFIED"}
+            files[freq]=path
             continue
         if manifest['name'] not in manifests:
             path=temp/manifest['name']
@@ -212,7 +247,13 @@ def minute_check(symbol):
     def choose():
         inv=inventory(symbol)
         available=[d for d,entry in inv.items() if "L3" in entry]
-        months=sampled(available,3,"minute-"+symbol)
+        months=[]
+        with tempfile.TemporaryDirectory() as t:
+            cache={}
+            for d in sampled(available,len(available),"minute-"+symbol):
+                if archive_days_present(inv[d]["L3"],d,Path(t),cache):
+                    months.append(d)
+                    if len(months)==3:break
         if len(months)!=3:
             raise ValueError(f"only {len(months)} of three full months available")
         return {"eligible":len(available),"months":{str(d):inv[d]["L3"]["1s"] for d in months}}

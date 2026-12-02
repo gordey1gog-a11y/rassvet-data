@@ -89,17 +89,20 @@ def rebuild(con,temp,sym,d,first,cum,previous_close,emit,clock):
         from raw r left join messages m using(bucket) order by ts""",[warm]).df()
     con.unregister("flags")
     con.register("sec",sec)
-    result={"1s":sec}
+    orphan=con.execute("""select ts//1000*1000 as ts,count(*) aggregated_trade_count from agg
+            where ts//1000*1000 not in (select ts from sec) group by 1 order by 1""").df()
+    result={"1s":sec,"messages_only":orphan}
     for size,name in [(5000,"5s"),(15000,"15s"),(30000,"30s"),(60000,"1m")]:
         agg=con.execute(f"""with reduced as (
               select ts//{size}*{size} ts,first(open order by ts) o,max(high) h,min(low) l,
                last(close order by ts) c,sum(volume) vol,sum(quote_volume) q,sum(taker_buy_volume) b,
-               sum(taker_sell_volume) s,sum(aggregated_trade_count) a,sum(trade_count) t,
+               sum(taker_sell_volume) s,sum(trade_count) t,
                max(largest_single_trade_notional) biggest,sum(large_trade_buy_notional) lb,
                sum(large_trade_sell_notional) ls from sec group by 1
-            ),grid as (select range ts from range({start},{end},{size})),
-            aligned as (select g.ts,r.* exclude(ts),coalesce(last_value(c ignore nulls)
-              over(order by g.ts rows unbounded preceding),?) p from grid g left join reduced r using(ts))
+            ),message_counts as (select ts//{size}*{size} ts,count(*) a from agg group by 1),
+            grid as (select range ts from range({start},{end},{size})),
+            aligned as (select g.ts,r.* exclude(ts),mc.a,coalesce(last_value(c ignore nulls)
+              over(order by g.ts rows unbounded preceding),?) p from grid g left join reduced r using(ts) left join message_counts mc using(ts))
             select ts,coalesce(o,p) open,coalesce(h,p) high,coalesce(l,p) low,coalesce(c,p) close,
                coalesce(vol,0) volume,coalesce(q,0) quote_volume,coalesce(b,0) taker_buy_volume,
                coalesce(s,0) taker_sell_volume,coalesce(a,0) aggregated_trade_count,
@@ -147,16 +150,25 @@ def run(symbols,select_only=False):
         files={}
         for layer in ("L1","L3"):
             files.update(materialize(assets[layer],m,temp))
-        expected={f:hashlib.sha256() for f in files}
-        actual={f:hashlib.sha256() for f in files}
+        expected={f:hashlib.sha256() for f in set(files)|{"messages_only"}}
+        actual={f:hashlib.sha256() for f in expected}
         counts=defaultdict(lambda:[0,0]);discrepancies=[]
         first,cum,prevclose=initial_observations(con,temp,sym,m)
         AUDIT.update(first_kline=str(first),initial_cumulative_delta=cum)
         d=max(first,m-30*DAY)
+        avail={}
+        for kind in ("trades","aggTrades"):
+            prefix=f"data/futures/um/daily/{kind}/{sym}/"
+            avail[kind]={date.fromisoformat(k[-14:-4]) for k in common.keys(prefix)}
+        gap_dates=set()
         from native_clock import RollingPercentile
         clock=RollingPercentile(temp)
         while d<=month_end(m):
             emit=d>=m
+            if d not in avail["trades"] or d not in avail["aggTrades"]:
+                if emit:raise ValueError(f"source archive missing in selected calendar month {d}")
+                gap_dates.add(d);d+=DAY
+                continue
             frames,cum,prevclose=rebuild(con,temp,sym,d,first,cum,prevclose,emit,clock)
             if emit:
                 path=csv_archive(temp,sym,"metrics",str(d))
@@ -168,7 +180,15 @@ def run(symbols,select_only=False):
                 frames["data"]=metrics
                 for freq,oracle in frames.items():
                     common.guard(month_end(m))
-                    published=con.execute("select * from read_parquet(?) where ts>=? and ts<?",[str(files[freq]),utc_ms(d),utc_ms(d+DAY)]).df()
+                    if freq in files:
+                        published=con.execute("select * from read_parquet(?) where ts>=? and ts<?",[str(files[freq]),utc_ms(d),utc_ms(d+DAY)]).df()
+                    elif freq=="messages_only":
+                        published=oracle.iloc[:0].copy()
+                    else:raise ValueError("missing required file "+freq)
+                    if freq!="data" and "history_gap" in published:
+                        oracle["history_gap"]=int(any(d-30*DAY<=gap<d for gap in gap_dates))
+                    elif freq!="data" and freq in files:
+                        AUDIT.setdefault("optional_fields_absent",{})[freq]=["history_gap"]
                     counts[freq][0]+=len(oracle); counts[freq][1]+=len(published)
                     if set(oracle.columns)!=set(published.columns):raise ValueError("schema differs "+freq)
                     a=hashlib.sha256();b=hashlib.sha256()
