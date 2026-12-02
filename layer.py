@@ -95,7 +95,10 @@ def main():
         for freq,(writer,path,n,lo,hi) in writers.items():
             writer.close()
             if path.stat().st_size>1_900_000_000: raise RuntimeError('oversized month')
-            sha=sha256_file(path);publish(tag,path)
+            sha=sha256_file(path)
+            # Keep immutable per-asset statistics with the upload, including when
+            # a later month cannot finish and the annual receipt stays absent.
+            publish(tag,f'{path}#rows={n} first_ts={lo} last_ts={hi} sha256={sha}')
             assets.append({'freq':freq,'url':f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{path.name}",'rows':n,'sha256':sha,'first_ts':lo,'last_ts':hi})
             path.unlink()
         writers.clear()
