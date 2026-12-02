@@ -91,6 +91,7 @@ def main():
     cumulative,last_close=previous(s,start,first1) if layer=='L3' else (0.0,None)
     raw_days=set(listing_raw(s)) if layer=='L3' else set()
     bad_history=set()
+    cumulative_valid=True
     def flush():
         for freq,(writer,path,n,lo,hi) in writers.items():
             writer.close()
@@ -109,7 +110,9 @@ def main():
             flush();current_month=d.month
         key=dates.get(d)
         if key is None or layer=='L3' and d not in raw_days:
-            if layer=='L3':bad_history.add(d)
+            if layer=='L3':
+                bad_history.add(d)
+                if d>=start:cumulative_valid=False
             if d>=start: gaps.append([str(d),'MISSING',0,'no daily archive'])
         else:
             warm=d<start
@@ -118,7 +121,9 @@ def main():
                     data,last_close=flow(key,d,warm,first1,conn,last_close)
                 except AmbiguousFillIDs as exc:
                     bad_history.add(d)
-                    if not warm:gaps.append([str(d),'SOURCE_INTEGRITY_FAILED',0,str(exc)])
+                    if not warm:
+                        cumulative_valid=False
+                        gaps.append([str(d),'SOURCE_INTEGRITY_FAILED',0,str(exc)])
                     last_close=None
                     d+=timedelta(days=1)
                     continue
@@ -127,7 +132,7 @@ def main():
             if not warm:
                 for freq,df in data.items():
                     if freq=='1m' and layer=='L3':
-                        df['cumulative_delta']=df.delta.cumsum()+cumulative
+                        df['cumulative_delta']=df.delta.cumsum()+cumulative if cumulative_valid else np.nan
                         cumulative=float(df.cumulative_delta.iloc[-1])
                     for col in df.columns:
                         if col=='symbol':df[col]=df[col].astype('string')
