@@ -77,7 +77,7 @@ def rebuild(con,temp,sym,d,first,cum,previous_close,emit,clock):
     validate_period(con,"agg",d)
     warm=int((d-first).days<30)
     sec=con.execute("""with raw as (select ts//1000*1000 as bucket,
-          first(price order by ts,id) open,max(price) high,min(price) low,last(price order by ts,id) close,
+          first(price order by ts,id) AS "open",max(price) AS "high",min(price) AS "low",last(price order by ts,id) AS "close",
           fsum(qty) volume,fsum(quote) quote_volume,fsum(if(maker,0,qty)) taker_buy_volume,
           fsum(if(maker,qty,0)) taker_sell_volume, count(*) trade_count,
           max(quote) largest_single_trade_notional,fsum(if(large and not maker,quote,0)) large_trade_buy_notional,
@@ -103,7 +103,7 @@ def rebuild(con,temp,sym,d,first,cum,previous_close,emit,clock):
             grid as (select range ts from range({start},{end},{size})),
             aligned as (select g.ts,r.* exclude(ts),mc.a,coalesce(last_value(c ignore nulls)
               over(order by g.ts rows unbounded preceding),?) p from grid g left join reduced r using(ts) left join message_counts mc using(ts))
-            select ts,coalesce(o,p) open,coalesce(h,p) high,coalesce(l,p) low,coalesce(c,p) close,
+            select ts,coalesce(o,p) AS "open",coalesce(h,p) AS "high",coalesce(l,p) AS "low",coalesce(c,p) AS "close",
                coalesce(vol,0) volume,coalesce(q,0) quote_volume,coalesce(b,0) taker_buy_volume,
                coalesce(s,0) taker_sell_volume,coalesce(a,0) aggregated_trade_count,
                coalesce(t,0) trade_count,coalesce(biggest,0) largest_single_trade_notional,
