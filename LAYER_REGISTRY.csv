@@ -1,0 +1,121 @@
+layer,coin,status,reason
+L1,1000BONKUSDT,OK,
+L2,1000BONKUSDT,OK,
+L3,1000BONKUSDT,ACTIVE,run 46942196275 failure: missing verified receipt pair
+L4,1000BONKUSDT,OK,
+L1,1000PEPEUSDT,OK,
+L2,1000PEPEUSDT,OK,
+L3,1000PEPEUSDT,ACTIVE,
+L4,1000PEPEUSDT,OK,
+L1,AGTUSDT,OK,
+L2,AGTUSDT,OK,
+L3,AGTUSDT,ACTIVE,
+L4,AGTUSDT,OK,
+L1,BIOUSDT,OK,
+L2,BIOUSDT,OK,
+L3,BIOUSDT,ACTIVE,
+L4,BIOUSDT,OK,
+L1,BLESSUSDT,OK,
+L2,BLESSUSDT,OK,
+L3,BLESSUSDT,ACTIVE,
+L4,BLESSUSDT,OK,
+L1,BNBUSDT,OK,outside daily archive coverage
+L2,BNBUSDT,OK,
+L3,BNBUSDT,ACTIVE,run 46940869234 failure: missing verified receipt pair
+L4,BNBUSDT,OK,outside daily archive coverage
+L1,BTCUSDT,OK,outside daily archive coverage
+L2,BTCUSDT,OK,
+L3,BTCUSDT,FAILED,run 46921964881 failure: missing verified receipt pair | run 46922794995 failure: missing verified receipt pair | run 46923533126 failure: missing verified receipt pair | run 46924188180 failure: missing verified receipt pair | run 46924602062 failure: missing verified receipt pair
+L4,BTCUSDT,OK,outside daily archive coverage
+L1,COAIUSDT,OK,
+L2,COAIUSDT,OK,
+L3,COAIUSDT,ACTIVE,
+L4,COAIUSDT,OK,
+L1,DOGEUSDT,OK,outside daily archive coverage
+L2,DOGEUSDT,OK,
+L3,DOGEUSDT,ACTIVE,run 46940869234 failure: missing verified receipt pair
+L4,DOGEUSDT,OK,outside daily archive coverage
+L1,DOODUSDT,OK,
+L2,DOODUSDT,OK,
+L3,DOODUSDT,ACTIVE,
+L4,DOODUSDT,OK,
+L1,EIGENUSDT,OK,
+L2,EIGENUSDT,OK,
+L3,EIGENUSDT,ACTIVE,
+L4,EIGENUSDT,OK,
+L1,ENAUSDT,OK,
+L2,ENAUSDT,OK,
+L3,ENAUSDT,ACTIVE,
+L4,ENAUSDT,OK,
+L1,ETHUSDT,OK,outside daily archive coverage
+L2,ETHUSDT,OK,
+L3,ETHUSDT,FAILED,run 46921964881 failure: missing verified receipt pair | run 46922794995 failure: missing verified receipt pair | run 46923533126 failure: missing verified receipt pair | run 46924188180 failure: missing verified receipt pair | run 46924602062 failure: missing verified receipt pair
+L4,ETHUSDT,OK,outside daily archive coverage
+L1,HUSDT,OK,
+L2,HUSDT,OK,
+L3,HUSDT,ACTIVE,
+L4,HUSDT,OK,
+L1,HYPEUSDT,OK,
+L2,HYPEUSDT,OK,
+L3,HYPEUSDT,ACTIVE,
+L4,HYPEUSDT,OK,
+L1,JCTUSDT,OK,
+L2,JCTUSDT,OK,
+L3,JCTUSDT,ACTIVE,
+L4,JCTUSDT,OK,
+L1,JELLYJELLYUSDT,OK,
+L2,JELLYJELLYUSDT,OK,
+L3,JELLYJELLYUSDT,ACTIVE,
+L4,JELLYJELLYUSDT,OK,
+L1,LINKUSDT,OK,outside daily archive coverage
+L2,LINKUSDT,OK,
+L3,LINKUSDT,ACTIVE,run 46940230789 failure: missing verified receipt pair | run 46940869234 failure: missing verified receipt pair
+L4,LINKUSDT,OK,outside daily archive coverage
+L1,MYXUSDT,OK,
+L2,MYXUSDT,OK,
+L3,MYXUSDT,ACTIVE,
+L4,MYXUSDT,OK,
+L1,ORDIUSDT,OK,
+L2,ORDIUSDT,OK,
+L3,ORDIUSDT,ACTIVE,run 46941963397 failure: missing verified receipt pair
+L4,ORDIUSDT,OK,
+L1,PUMPUSDT,FAILED,run 46931253044 failure: missing verified receipt pair
+L2,PUMPUSDT,FAILED,run 46931253044 failure: missing verified receipt pair
+L3,PUMPUSDT,ACTIVE,
+L4,PUMPUSDT,OK,
+L1,SOLUSDT,OK,outside daily archive coverage
+L2,SOLUSDT,OK,
+L3,SOLUSDT,ACTIVE,run 46940869234 failure: missing verified receipt pair
+L4,SOLUSDT,OK,outside daily archive coverage
+L1,SPXUSDT,OK,
+L2,SPXUSDT,OK,
+L3,SPXUSDT,ACTIVE,
+L4,SPXUSDT,OK,
+L1,SUIUSDT,OK,
+L2,SUIUSDT,OK,
+L3,SUIUSDT,ACTIVE,
+L4,SUIUSDT,OK,
+L1,TRXUSDT,OK,outside daily archive coverage
+L2,TRXUSDT,OK,
+L3,TRXUSDT,ACTIVE,run 46940230789 failure: missing verified receipt pair
+L4,TRXUSDT,OK,outside daily archive coverage
+L1,WIFUSDT,OK,
+L2,WIFUSDT,OK,
+L3,WIFUSDT,ACTIVE,
+L4,WIFUSDT,OK,
+L1,WLDUSDT,OK,
+L2,WLDUSDT,OK,
+L3,WLDUSDT,ACTIVE,
+L4,WLDUSDT,OK,
+L1,XRPUSDT,OK,outside daily archive coverage
+L2,XRPUSDT,OK,
+L3,XRPUSDT,ACTIVE,run 46940230789 failure: missing verified receipt pair
+L4,XRPUSDT,OK,outside daily archive coverage
+L1,ZECUSDT,OK,outside daily archive coverage
+L2,ZECUSDT,OK,
+L3,ZECUSDT,ACTIVE,run 46940230789 failure: missing verified receipt pair
+L4,ZECUSDT,OK,outside daily archive coverage
+L1,UAIUSDT,OK,
+L2,UAIUSDT,OK,
+L3,UAIUSDT,ACTIVE,
+L4,UAIUSDT,OK,
