@@ -119,6 +119,10 @@ def main():
                     if freq=='1m' and layer=='L3':
                         df['cumulative_delta']=df.delta.cumsum()+cumulative
                         cumulative=float(df.cumulative_delta.iloc[-1])
+                    for col in df.columns:
+                        if col=='symbol':df[col]=df[col].astype('string')
+                        elif col in ('ts','trade_count','aggregated_trade_count','history_gap','warmup'):df[col]=df[col].astype('int64')
+                        else:df[col]=pd.to_numeric(df[col],errors='raise').astype('float64')
                     table=pa.Table.from_pandas(df,preserve_index=False)
                     if freq not in writers:
                         path=ROOT/f'{ident}_{d:%Y%m}_{freq}.parquet'
