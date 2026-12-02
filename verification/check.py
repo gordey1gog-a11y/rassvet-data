@@ -273,42 +273,80 @@ def minute_check(symbol):
     AUDIT.update(symbol=symbol,sampling_frame_months=receipt["eligible"],
         sampling_rule=receipt["selection"],months=[str(m)[:7] for m in months],months_finished=[],
         production_commit=os.environ.get("GITHUB_SHA"),whole_L3_coverage="not evaluated by this minute check")
-    total=bad=0;scope_counts={}
     for m,snapshot in months.items():
-        with tempfile.TemporaryDirectory() as tmp, duckdb.connect() as con:
-            temp=Path(tmp)
-            con.execute("set threads=2");con.execute("set memory_limit='4GB'")
-            con.execute("set temp_directory=?",[str(temp/"spill")])
-            if snapshot:
-                path=materialize({"1s":snapshot},m,temp,{"1s"})["1s"]
-                common.guard(month_end(m))
-                con.execute("create temp table bars as select * from read_parquet(?)",[str(path)])
-                scope="PUBLISHED_PARQUET"
-                details={"published_asset":snapshot[0]["browser_download_url"]}
-            else:
-                scope="RECONSTRUCTED_ONLY"
-                details=build_seconds(con,temp,symbol,m,AUDIT)
-            AUDIT["current_month_scope"]=scope
-            low,high=con.execute("select min(ts),max(ts) from bars").fetchone()
-            common.guard(high)
-            if low<utc_ms(m) or high>=utc_ms(month_end(m)+DAY):
-                raise ValueError("unexpected 1s timestamps")
-            ref=csv_archive(temp,symbol,"klines",str(m)[:7],"1m")
-            if ref is None:
-                raise ValueError("official monthly klines missing")
-            frame(con,ref,KLINE,month_end(m),"official")
-            off_n,unique_n,aligned,first_ts,last_ts=con.execute("select count(*),count(distinct ts),count(*) filter(where ts%60000=0),min(ts),max(end_ts) from official").fetchone()
-            if last_ts is None:raise ValueError("empty official month")
-            common.guard(last_ts)
-            if (off_n!=unique_n or off_n!=aligned or off_n!=month_end(m).day*1440 or
-                first_ts!=utc_ms(m) or last_ts!=utc_ms(month_end(m)+DAY)-1):
-                raise ValueError("official monthly 1m reference has a duplicate, gap or invalid grid")
-            n,b,empty=con.execute("""with reconstructed as (
+        scope="PUBLISHED_PARQUET" if snapshot else "RECONSTRUCTED_ONLY"
+        AUDIT["current_month_scope"]=scope
+        record={"month":str(m)[:7],"scope":scope,"expected_minutes":month_end(m).day*1440}
+        try:
+            with tempfile.TemporaryDirectory() as tmp, duckdb.connect() as con:
+                temp=Path(tmp)
+                con.execute("set threads=2");con.execute("set memory_limit='4GB'")
+                con.execute("set temp_directory=?",[str(temp/"spill")])
+                if snapshot:
+                    path=materialize({"1s":snapshot},m,temp,{"1s"})["1s"]
+                    common.guard(month_end(m))
+                    con.execute("create temp table bars as select * from read_parquet(?)",[str(path)])
+                    record.update(published_asset=snapshot[0]["browser_download_url"],unresolved_dates=[],duplicate_dates=[])
+                else:record.update(build_seconds(con,temp,symbol,m,AUDIT))
+                low,high=con.execute("select min(ts),max(ts) from bars").fetchone()
+                if high is not None:
+                    common.guard(high)
+                    if low<utc_ms(m) or high>=utc_ms(month_end(m)+DAY):raise ValueError("unexpected 1s timestamps")
+                ref=csv_archive(temp,symbol,"klines",str(m)[:7],"1m")
+                if ref is None:raise ValueError("official monthly klines missing")
+                frame(con,ref,KLINE,month_end(m),"official")
+                count,unique,aligned,lo,hi=con.execute("select count(*),count(distinct ts),count(*) filter(where ts%60000=0),min(ts),max(end_ts) from official").fetchone()
+                if hi is None:raise ValueError("empty official month")
+                common.guard(hi)
+                if count!=unique or count!=aligned or count!=record["expected_minutes"] or lo!=utc_ms(m) or hi!=utc_ms(month_end(m)+DAY)-1:
+                    raise ValueError("official monthly 1m reference has a duplicate, gap or invalid grid")
+                dates=[m+i*DAY for i in range(month_end(m).day) if str(m+i*DAY) not in record["unresolved_dates"]]
+                if record["duplicate_dates"]:
+                    control=score_days(con,"control_bars",[date.fromisoformat(d) for d in record["duplicate_dates"]])
+                    record["raw_once_control"]=dict(minutes=control[0],mismatches=control[1],
+                        mismatch_pct=100*control[1]/control[0],scope="each source row once, duplicate IDs retained; affected days only")
+                n,b,empty=score_days(con,"bars",dates)
+                record.update(minutes=n,mismatches=b,no_trade_minutes=empty)
+                if n!=len(dates)*1440:raise ValueError("comparison denominator differs from scored calendar days")
+        except Exception as exc:
+            record.update(minutes=0,mismatches=0,reason=f"{type(exc).__name__}: {exc}")
+        record.update(score_summary([record]))
+        AUDIT["months_finished"].append(record)
+    scopes={r["scope"] for r in AUDIT["months_finished"]}
+    summary=score_summary(AUDIT["months_finished"])
+    for_scope={k:score_summary([r for r in AUDIT["months_finished"] if r["scope"]==k]) for k in sorted(scopes)}
+    for group in for_scope.values():group["months"]=group["month_count"]
+    return dict(**summary,by_scope=for_scope,
+        published_three_month_parity=scopes=={"PUBLISHED_PARQUET"} and summary["pass"])
+
+
+def score_summary(records):
+    expected=sum(r["expected_minutes"] for r in records)
+    scored=sum(r["minutes"] for r in records)
+    bad=sum(r["mismatches"] for r in records)
+    unresolved=expected-scored
+    if unresolved<0:raise ValueError("negative unresolved minutes")
+    integrity=any(r.get("duplicate_dates") or r.get("unresolved_dates") or r.get("reason") for r in records)
+    pct=100*bad/scored if scored else None
+    return dict(month_count=len(records),expected_minutes=expected,minutes=scored,mismatches=bad,
+        unresolved_minutes=unresolved,mismatch_pct=pct,scored_threshold_pass=pct is not None and pct<0.1,
+        mismatch_pct_lower_bound=100*bad/expected,mismatch_pct_upper_bound=100*(bad+unresolved)/expected,
+        integrity_pass=not integrity,**{"pass":not unresolved and not integrity and pct is not None and pct<0.1})
+
+
+def score_days(con,bar_table,days):
+    if not days:return (0,0,0)
+    if bar_table not in {"bars","control_bars"}:raise ValueError("unexpected bar table")
+    con.execute("create or replace temp table selected_day(day_start bigint)")
+    con.executemany("insert into selected_day values (?)",[(utc_ms(d),) for d in days])
+    con.execute(f"create or replace temp view selected_bars as select * from {bar_table} where ts//86400000*86400000 in(select day_start from selected_day)")
+    con.execute("create or replace temp view selected_reference as select * from official where ts//86400000*86400000 in(select day_start from selected_day)")
+    return con.execute("""with reconstructed as (
               select ts//60000*60000 ts,first(open order by ts) o,max(high) h,min(low) l,
-                last(close order by ts) c,sum(volume) v,count(*) n,count(distinct ts) un from bars group by 1
+                last(close order by ts) c,sum(volume) v,count(*) n,count(distinct ts) un from selected_bars group by 1
               ),joined as (
                 select coalesce(a.ts,b.ts) ts,a.*,b.o,b.h,b.l,b.c,b.v,b.n,b.un
-                from official a full join reconstructed b using(ts)
+                from selected_reference a full join reconstructed b using(ts)
               ),carry as (
                 select *,last_value(c ignore nulls) over(order by ts) last_close from joined
               )
@@ -318,18 +356,6 @@ def minute_check(symbol):
                or abs(coalesce(l,last_close)-low)>1e-9 or abs(coalesce(c,last_close)-close)>1e-9
                or abs(coalesce(v,0)-volume)>1e-9 then 1 else 0 end),
                sum(case when n is null then 1 else 0 end) from carry""").fetchone()
-            if not n:
-                raise ValueError("empty official month")
-            total+=n;bad+=b
-            scope_counts.setdefault(scope,[0,0,0])
-            scope_counts[scope][0]+=n;scope_counts[scope][1]+=b;scope_counts[scope][2]+=1
-            AUDIT['months_finished'].append(dict(month=str(m)[:7],minutes=n,mismatches=b,
-                mismatch_pct=100*b/n,no_trade_minutes=empty,scope=scope,**details))
-    scope_summary={k:dict(minutes=n,mismatches=b,months=periods,mismatch_pct=100*b/n,
-        **{"pass":100*b/n<0.1}) for k,(n,b,periods) in scope_counts.items()}
-    return dict(minutes=total,mismatches=bad,mismatch_pct=100*bad/total,by_scope=scope_summary,
-        published_three_month_parity=scope_counts.get("PUBLISHED_PARQUET",[0,0,0])[2]==3 and 100*bad/total<0.1,
-        **{"pass":100*bad/total<0.1})
 
 
 def cli(argv=None):
@@ -360,7 +386,7 @@ def cli(argv=None):
                     symbols=list(json.loads(rp.read_text(encoding="utf-8-sig")))
             if len(symbols)!=30:raise ValueError("sampling frame has fewer or more than 30 symbols")
             AUDIT.update(oracle.run(symbols,args.mode=="select"))
-        AUDIT["status"]="AGREE" if AUDIT.get("pass") else ("DISAGREE" if AUDIT.get("pass") is False else "SELECTED")
+        AUDIT["status"]="INCOMPLETE" if AUDIT.get("unresolved_minutes",0)>0 else "AGREE" if AUDIT.get("pass") else ("DISAGREE" if AUDIT.get("pass") is False else "SELECTED")
     except Exception as exc:
         AUDIT.update(status="INCOMPLETE",reason=f"{type(exc).__name__}: {exc}")
         import traceback

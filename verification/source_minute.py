@@ -46,21 +46,54 @@ def build_seconds(con,temp,symbol,m,audit):
     audit["production_ohlcv_sql_sha256"]=hashlib.sha256(sql.encode()).hexdigest()
     audit["production_ohlcv_source"]="flow.py, fills grouped by UTC second"
     con.execute("create temp table bars(ts bigint,open double,high double,low double,close double,volume double)")
-    d=m;fill_count=0;daily=[]
+    con.execute("create temp table control_bars as select * from bars where false")
+    d=m;fill_count=0;daily=[];unresolved=[];duplicate_days=[];verified_files=0
     while d<=month_end(m):
-        path=csv_archive(temp,symbol,"trades",str(d))
-        if path is None:raise ValueError(f"official fills archive missing for frozen day {d}")
-        frame(con,path,TRADES,d,"fills")
-        path.unlink()
-        common.guard(d)
-        n,lo,hi,ids=con.execute("select count(*),min(ts),max(ts),count(distinct id) from fills").fetchone()
-        if not n:raise ValueError(f"empty fills archive for frozen day {d}")
-        common.guard(int(hi))
-        if lo<utc_ms(d) or hi>=utc_ms(d+timedelta(days=1)) or n!=ids:raise ValueError(f"fill timestamp or ID integrity check failed for {d}")
-        # Production derives one large-trade label for each unique fill ID. None
-        # of its six OHLCV fields depend on that label; that join is a bijection.
-        con.execute(f"insert into bars select {sql} from fills group by 1 order by 1")
-        fill_count+=n;daily.append({"date":str(d),"fills":n})
-        d+=timedelta(days=1)
-    con.execute("drop table fills")
-    return {"fills":fill_count,"days":daily,"source_archive_sha256_verified_days":len(daily)}
+        info={"date":str(d)}
+        try:
+            path=csv_archive(temp,symbol,"trades",str(d))
+            if path is None:raise ValueError("official raw archive missing")
+            verified_files+=1
+            frame(con,path,TRADES,d,"fills")
+            path.unlink()
+            common.guard(d)
+            start=utc_ms(d);end=utc_ms(d+timedelta(days=1))
+            n,ids,lo,hi,outside,null_id,null_ts=con.execute("""select count(*),count(distinct id),min(ts),max(ts),
+                count(*) filter(where ts<? or ts>=?),count(*) filter(where id is null),
+                count(*) filter(where ts is null) from fills""",[start,end]).fetchone()
+            if hi is not None:common.guard(int(hi))
+            info.update(fills=n,distinct_ids=ids,min_ms=lo,max_ms=hi,out_of_day_rows=outside,
+                        null_ids=null_id,null_timestamps=null_ts)
+            if n>ids+null_id:
+                dup=con.execute("""with dup as (select id,count(*) n,
+                    count(distinct (ts,price,qty,quote,maker)) variants
+                    from fills where id is not null group by id having count(*)>1)
+                    select count(*),sum(n-1),count(*) filter(where variants=1),
+                    count(*) filter(where variants>1),sum(n-variants),sum(n*n-n) from dup""").fetchone()
+                info.update(zip(("duplicate_id_count","extra_id_occurrences","identical_only_id_count",
+                    "conflicting_id_count","extra_identical_rows","extra_production_join_rows"),map(int,dup)))
+            if not n or outside or null_id or null_ts:
+                raise ValueError("production rejects out-of-day timestamps or input lacks required timestamps/IDs")
+            con.execute("begin transaction")
+            try:
+                if n!=ids:
+                    # Production labels have exactly one row per source row. Its inner
+                    # join on ID multiplies n occurrences of the same ID into n*n rows.
+                    con.execute(f"insert into control_bars select {sql} from fills group by 1 order by 1")
+                    con.execute(f"insert into bars select {sql} from fills join (select id from fills) labels using(id) group by 1 order by 1")
+                else:
+                    con.execute(f"insert into bars select {sql} from fills group by 1 order by 1")
+                con.execute("commit")
+            except Exception:
+                con.execute("rollback")
+                raise
+            if n!=ids:
+                duplicate_days.append(str(d));info["status"]="SCORED_PRODUCTION_JOIN_INTEGRITY_FAIL"
+            else:info["status"]="SCORED"
+            fill_count+=n
+        except Exception as exc:
+            unresolved.append(str(d));info.update(status="UNVERIFIED",reason=f"{type(exc).__name__}: {exc}")
+        daily.append(info);d+=timedelta(days=1)
+    con.execute("drop table if exists fills")
+    return {"fills_scored":fill_count,"days":daily,"source_archive_sha256_verified_days":verified_files,
+            "unresolved_dates":unresolved,"duplicate_dates":duplicate_days}
