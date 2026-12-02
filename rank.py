@@ -40,6 +40,7 @@ def rank(pair):
 CORE=json.loads(Path('core.json').read_text(encoding='utf-8-sig'))
 def main():
     pairs=list(csv.reader(Path('pairs.csv').read_text(encoding='utf-8-sig').splitlines()))[1:]
+    pairs.extend((s, '') for s in CORE if s not in {row[0] for row in pairs})
     with ThreadPoolExecutor(max_workers=24) as pool:
         table=list(pool.map(rank,pairs))
     eligible=sorted([r for r in table if 'median_daily_quote_volume' in r],key=lambda r:(-r['median_daily_quote_volume'],r['symbol']))[:100]

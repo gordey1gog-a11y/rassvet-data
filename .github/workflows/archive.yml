@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
-      - run: pip -q install pyarrow duckdb
+      - run: pip -q install pandas pyarrow duckdb requests
       - run: python run.py
         env:
           UNIT: ${{ matrix.unit }}
