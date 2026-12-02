@@ -58,7 +58,7 @@ def flow(key,day,warm,first,conn,last_close):
     start=int(datetime.combine(day,datetime.min.time(),timezone.utc).timestamp()*1000)
     rawkey=key.replace('/aggTrades/','/trades/').replace('-aggTrades-','-trades-')
     path=expand(rawkey,'fills',conn,'fills',zip('id price qty quote ts maker'.split(),'BIGINT DOUBLE DOUBLE DOUBLE BIGINT BOOLEAN'.split()))
-    lo,hi=conn.execute('select min(ts),max(ts) from fills').fetchone();guard(int(hi))
+    lo,hi=conn.execute('select min(ts),max(ts) from fills').fetchall()[0];guard(int(hi))
     if lo<start or hi>=start+86400000:raise ValueError('raw day mismatch')
     frame=conn.sql('select id,ts,quote from fills order by ts,id').df()
     hist=Path('output/hist')
@@ -90,7 +90,7 @@ def flow(key,day,warm,first,conn,last_close):
     path.unlink()
     if warm:return {},last_close
     aggpath=expand(key,'agg',conn,'messages',zip('id price qty first_id last_id ts maker'.split(),'BIGINT DOUBLE DOUBLE BIGINT BIGINT BIGINT BOOLEAN'.split()))
-    lo,hi=conn.execute('select min(ts),max(ts) from messages').fetchone();guard(int(hi))
+    lo,hi=conn.execute('select min(ts),max(ts) from messages').fetchall()[0];guard(int(hi))
     if lo<start or hi>=start+86400000:raise ValueError('agg day mismatch')
     msgs=conn.sql('select ts//1000*1000 t,count(*) n from messages group by 1').df().set_index('t').n
     aggpath.unlink()
