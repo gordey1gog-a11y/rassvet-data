@@ -1,0 +1,28 @@
+name: archive
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        required: true
+        type: string
+      parallel:
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  archive:
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      matrix:
+        unit: ${{ fromJSON(inputs.jobs) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip -q install pyarrow duckdb
+      - run: python run.py
+        env:
+          UNIT: ${{ matrix.unit }}
+          GH_TOKEN: ${{ github.token }}
