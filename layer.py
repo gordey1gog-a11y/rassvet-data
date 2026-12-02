@@ -5,6 +5,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import duckdb
+from flow import flow,previous
+DEPTH_TAIL=None
 
 ROOT=Path('output')
 KINDS={'L1':('metrics',''), 'L2':('premiumIndexKlines','1m'), 'L3':('aggTrades',''), 'L4':('bookDepth','')}
@@ -27,6 +29,7 @@ def source(key):
     return pd.read_csv(path,header=None if first.lstrip('-').isdigit() else 0)
 
 def transform(layer,key,day):
+    global DEPTH_TAIL
     df=source(key)
     if layer=='L2':
         df=df.iloc[:,:5].copy()
@@ -43,7 +46,9 @@ def transform(layer,key,day):
         if not df.pct.isin(list(range(-5,0))+list(range(1,6))).any(): raise ValueError('unknown levels')
         pivot=df.pivot_table(index='ts',columns='pct',values='notional',aggfunc='last').sort_index()
         start=millis(day)
-        grid=pd.Index(np.arange(start,start+DAY,60000),name='ts')
+        if DEPTH_TAIL is not None:pivot=pd.concat([DEPTH_TAIL,pivot]).sort_index()
+        DEPTH_TAIL=pivot.tail(150).copy()
+        grid=pd.Index(np.arange(start-5*60000,start+DAY,60000),name='ts')
         pivot=pivot.reindex(grid,method='ffill',tolerance=60000)
         data={}
         for i in range(1,6):
@@ -53,82 +58,14 @@ def transform(layer,key,day):
             for name,col in [('bid_notional',b),('ask_notional',a),('imbalance',im)]:
                 data[f'{name}_{i}']=col
                 for n in (1,5): data[f'{name}_{i}_change_{n}m']=col.diff(n)
-        df=pd.DataFrame(data,index=grid).reset_index()
+        df=pd.DataFrame(data,index=grid).loc[start:].reset_index()
     guard(int(df.ts.max()))
     if df.ts.min()<millis(day) or df.ts.max()>=millis(day)+DAY: raise ValueError('wrong day')
     return {'data':df.sort_values('ts')}
 
-def flow(key,day,warm,first,conn):
-    start=millis(day)
-    # Aggregate trade messages supply the OHLCV and message count. Individual fills
-    # supply the trade-size distribution, since multiple fills can share a message.
-    rawkey=key.replace('/aggTrades/','/trades/').replace('-aggTrades-','-trades-')
-    rawpath=ROOT/'fills.zip'
-    if not archive(rawkey,rawpath): raise FileNotFoundError(rawkey)
-    guard(rawkey)
-    with zipfile.ZipFile(rawpath) as z:
-        with z.open(z.namelist()[0]) as src, open(ROOT/'fills.csv','wb') as dst: shutil.copyfileobj(src,dst)
-    with open(ROOT/'fills.csv','rb') as f: header=not f.readline().split(b',')[0].isdigit()
-    columns="{'id':'BIGINT','price':'DOUBLE','qty':'DOUBLE','quote':'DOUBLE','ts':'BIGINT','maker':'BOOLEAN'}"
-    conn.execute(f"create or replace temp view fills as select * from read_csv('output/fills.csv',header={str(header).lower()},columns={columns})")
-    lo,hi=conn.sql('select min(ts),max(ts) from fills').fetchone()
-    guard(int(hi))
-    if lo<start or hi>=start+DAY: raise ValueError('fills outside day')
-    history=sorted((ROOT/'hist').glob('*.parquet'))
-    for f in history:
-        if date.fromisoformat(f.stem)<day-timedelta(days=30): f.unlink()
-    history=sorted((ROOT/'hist').glob('*.parquet'))
-    threshold=None
-    if history and not warm:
-        # Exact linear percentile via order statistics on a frequency table.
-        q="""with v as (select notional,sum(n)::bigint n from read_parquet('output/hist/*.parquet') group by 1),
-          c as (select *,sum(n) over(order by notional) k,sum(n) over() total from v),
-          p as (select *, (total-1)*0.99 pos from c)
-          select min(notional) filter(where k>floor(pos))*(1-max(pos-floor(pos)))+
-                 min(notional) filter(where k>ceil(pos))*max(pos-floor(pos)) from p"""
-        threshold=conn.sql(q).fetchone()[0]
-    if not warm:
-        if threshold is None:
-            compare='quantile_cont(quote,0.99) over(order by ts,id rows between unbounded preceding and 1 preceding)'
-        else: compare=str(float(threshold))
-        fills=conn.sql(f"""with x as (select *,{compare} cutoff from fills)
-          select ts//1000*1000 as ts,count(*) trade_count,max(quote) largest_single_trade_notional,
-          sum(case when quote>cutoff and not maker then quote else 0 end) large_trade_buy_notional,
-          sum(case when quote>cutoff and maker then quote else 0 end) large_trade_sell_notional
-          from x group by 1 order by 1""").df()
-    file=ROOT/'hist'/(str(day)+'.parquet')
-    conn.execute(f"copy (select quote notional,count(*) n from fills group by 1) to '{file.as_posix()}' (format parquet,compression zstd)")
-    (ROOT/'fills.csv').unlink(); rawpath.unlink()
-    if warm: return {}
-    df=source(key)
-    df=df.iloc[:,:7].copy()
-    df.columns=['id','price','qty','first_id','last_id','ts','maker']
-    guard(int(df.ts.max()))
-    if df.ts.min()<start or df.ts.max()>=start+DAY: raise ValueError('aggTrades outside day')
-    df=df.sort_values(['ts','id'])
-    df['ts']=df.ts//1000*1000
-    df['quote_volume']=df.price*df.qty
-    df['taker_buy_volume']=df.qty.where(~df.maker,0)
-    df['taker_sell_volume']=df.qty.where(df.maker,0)
-    bars=df.groupby('ts',sort=True).agg(open=('price','first'),high=('price','max'),low=('price','min'),close=('price','last'),volume=('qty','sum'),quote_volume=('quote_volume','sum'),taker_buy_volume=('taker_buy_volume','sum'),taker_sell_volume=('taker_sell_volume','sum'),aggregated_trade_count=('id','count'))
-    bars=bars.join(fills.set_index('ts'),how='outer')
-    if bars.isna().any().any(): raise ValueError('individual and aggregated trades cover different seconds')
-    bars['delta']=bars.taker_buy_volume-bars.taker_sell_volume
-    bars['warmup']=int((day-first).days<30)
-    bars['vwap']=bars.quote_volume/bars.volume
-    out={'1s':bars.reset_index()}
-    for n in (5,15,30,60):
-        ag={c:'sum' for c in bars if c not in ('open','high','low','close','vwap','warmup','largest_single_trade_notional')}
-        ag.update(open='first',high='max',low='min',close='last',largest_single_trade_notional='max',warmup='max')
-        g=bars.groupby(bars.index//(1000*n)*(1000*n)).agg(ag).reindex(pd.Index(range(start,start+DAY,n*1000),name='ts'))
-        g['close']=g.close.ffill()
-        for c in ('open','high','low'): g[c]=g[c].fillna(g.close)
-        for c in ag:
-            if c not in ('open','high','low','close','warmup'): g[c]=g[c].fillna(0)
-        g['warmup']=int((day-first).days<30)
-        g['vwap']=g.quote_volume/g.volume.replace(0,np.nan)
-        out['1m' if n==60 else f'{n}s']=g.reset_index()
-    return out
+
+def listing_raw(s):
+    return [date.fromisoformat(k[-14:-4]) for k in keys(f'data/futures/um/daily/trades/{s}/')]
 
 def sha256_file(f):
     with open(f,'rb') as src: return hashlib.file_digest(src,'sha256').hexdigest()
@@ -146,12 +83,14 @@ def main():
     dates=listing(s,layer)
     first1=date.fromisoformat(json.loads(Path('starts.json').read_text(encoding='utf-8-sig'))[s]) if Path('starts.json').exists() and s in json.loads(Path('starts.json').read_text(encoding='utf-8-sig')) else begin
     start=max(begin,first1)
-    work_start=max(first1,start-timedelta(days=30)) if layer=='L3' else start
+    work_start=max(first1,start-timedelta(days=30)) if layer=='L3' else max(first1,start-timedelta(days=1)) if layer=='L4' else start
     conn=duckdb.connect()
     conn.execute("set memory_limit='3GB'")
     conn.execute("set threads=2")
     gaps=[]; assets=[]; writers={}; current_month=None
-    cumulative=0.0
+    cumulative,last_close=previous(s,start,first1) if layer=='L3' else (0.0,None)
+    raw_days=set(listing_raw(s)) if layer=='L3' else set()
+    bad_history=set()
     def flush():
         for freq,(writer,path,n,lo,hi) in writers.items():
             writer.close()
@@ -163,14 +102,18 @@ def main():
     d=work_start
     while d<=end:
         guard(d)
-        if d.month!=current_month:
+        if d.month!=current_month and layer=='L3':
             flush();current_month=d.month
         key=dates.get(d)
-        if key is None:
+        if key is None or layer=='L3' and d not in raw_days:
+            if layer=='L3':bad_history.add(d)
             if d>=start: gaps.append([str(d),'MISSING',0,'no daily archive'])
         else:
             warm=d<start
-            data=flow(key,d,warm,first1,conn) if layer=='L3' else transform(layer,key,d)
+            if layer=='L3':
+                data,last_close=flow(key,d,warm,first1,conn,last_close)
+                for df in data.values():df['history_gap']=int(any(d-timedelta(days=30)<=g<d for g in bad_history))
+            else:data=transform(layer,key,d)
             if not warm:
                 for freq,df in data.items():
                     if freq=='1m' and layer=='L3':
