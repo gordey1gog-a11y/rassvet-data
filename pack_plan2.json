@@ -1,0 +1,23 @@
+﻿{
+    "LINKUSDT":  {
+                     "LINKUSDT:L3:2025-01-01:2025-11-14":  "manifest_LINKUSDT_L3_2025-01-01_2025-11-14_46950229379_1.csv"
+                 },
+    "WIFUSDT":  {
+                    "WIFUSDT:L3:2025-01-01:2025-11-14":  "manifest_WIFUSDT_L3_2025-01-01_2025-11-14_46951142784_1.csv"
+                },
+    "BIOUSDT":  {
+                    "BIOUSDT:L3:2025-01-03:2025-11-14":  "manifest_BIOUSDT_L3_2025-01-03_2025-11-14_46952686131_1.csv"
+                },
+    "HUSDT":  {
+                  "HUSDT:L3:2025-06-25:2025-11-14":  "manifest_HUSDT_L3_2025-06-25_2025-11-14_46955567233_1.csv"
+              },
+    "DOODUSDT":  {
+                     "DOODUSDT:L3:2025-05-09:2025-11-14":  "manifest_DOODUSDT_L3_2025-05-09_2025-11-14_46954460872_1.csv"
+                 },
+    "1000BONKUSDT":  {
+                         "1000BONKUSDT:L3:2024-01-01:2024-12-31":  "manifest_1000BONKUSDT_L3_2024-01-01_2024-12-31_46944615265_1.csv"
+                     },
+    "EIGENUSDT":  {
+                      "EIGENUSDT:L3:2025-01-01:2025-11-14":  "manifest_EIGENUSDT_L3_2025-01-01_2025-11-14_46946050222_1.csv"
+                  }
+}

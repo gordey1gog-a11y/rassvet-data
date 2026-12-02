@@ -46,13 +46,21 @@ def group_repack(s,l,b,e,frequency,entries,sizes):
         publish(tag,f'{out}#rows={cnt} sha256={sha}')
         return [(f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{out.name}",sha)]
 def main():
-    s=os.environ['UNIT'].split(':')[1];plan=json.loads(Path('pack_plan.json').read_text(encoding='utf-8-sig'))[s]
+    s=os.environ['UNIT'].split(':')[1];plan=json.loads(Path('pack_plan'+os.environ['UNIT'].split(':')[0][4:]+'.json').read_text(encoding='utf-8-sig'))[s]
     tag='data-v1-'+s
     release=json.loads(subprocess.check_output(['gh','api',f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"]))
     sizes={a['browser_download_url']:a['size'] for a in release['assets']}
     results=[]
     for unit,row in plan.items():
         _,l,b,e=unit.split(':')
+        if isinstance(row,str):
+            original=row
+            guard(date.fromisoformat(e))
+            asset=next(a for a in release['assets'] if a['name']==original)
+            resp=requests.get(asset['browser_download_url'],timeout=60);resp.raise_for_status()
+            if asset['digest']!='sha256:'+hashlib.sha256(resp.content).hexdigest():raise ValueError('input receipt hash')
+            row=next(csv.DictReader(io.StringIO(resp.text)))
+            row['original_receipt']=original
         old=list(zip(json.loads(row['asset_urls']),json.loads(row['sha256'])))
         groups={}
         for url,h in old:

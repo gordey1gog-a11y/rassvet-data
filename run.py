@@ -2,7 +2,7 @@ import os,subprocess
 unit=os.environ['UNIT']
 if unit=='rank':
     from rank import main
-elif unit.startswith('pack:'):
+elif unit.startswith(('pack:', 'pack2:', 'pack3:')):
     from pack import main
 elif unit.startswith('verify:'):
     args=unit.split(':')[1:]
