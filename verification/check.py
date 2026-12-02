@@ -1,0 +1,305 @@
+"""Independent sealed-data audit. All market data stays on a GitHub runner."""
+import argparse
+import calendar
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import duckdb
+import numpy as np
+import pandas as pd
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import common
+
+REPO = "gordey1gog-a11y/rassvet-data"
+PATTERN = re.compile(r"^(\w+USDT)_(L[13])_(\d{4}-\d\d-\d\d)_(\d{4}-\d\d-\d\d)_(\d+)_(\d+)_(\d{4}(?:\d{2})?)_(data|1s|5s|15s|30s|1m)\.parquet$")
+SEED = b"RASSVET Night DATA 20261202 A16 independent verification"
+DAY = timedelta(days=1)
+AUDIT = {}
+
+
+def month_end(d):
+    return d.replace(day=calendar.monthrange(d.year, d.month)[1])
+
+
+def utc_ms(d):
+    return int(datetime.combine(d, datetime.min.time(), timezone.utc).timestamp()*1000)
+
+
+def sampled(keys, count, label):
+    def score(key):
+        return hashlib.sha256(SEED + label.encode() + str(key).encode()).hexdigest()
+    return sorted(keys, key=score)[:count]
+
+
+def api(path):
+    return json.loads(subprocess.check_output(["gh","api",path], text=True))
+
+
+def metadata(symbol):
+    release = api(f"repos/{REPO}/releases/tags/data-v1-{symbol}")
+    by_name = {}
+    page = 1
+    while True:
+        batch = api(f"repos/{REPO}/releases/{release['id']}/assets?per_page=100&page={page}")
+        by_name.update({x["name"]:x for x in batch})
+        if len(batch)<100:
+            break
+        page+=1
+    return by_name
+
+
+def inventory(symbol):
+    all_assets = metadata(symbol)
+    units = defaultdict(dict)
+    counts=defaultdict(int)
+    for name in all_assets:
+        m=PATTERN.fullmatch(name)
+        if m and m[2]=="L1":
+            counts["_".join(m.groups()[:6])]+=1
+    for name, asset in all_assets.items():
+        match = PATTERN.fullmatch(name)
+        if not match:
+            continue
+        sym, layer, begin, end, run, attempt, period, freq = match.groups()
+        if sym!=symbol:
+            continue
+        if layer=="L3" and len(period)!=6:
+            continue
+        ident="_".join((sym,layer,begin,end,run,attempt))
+        if layer=="L1" and counts[ident]==1:
+            first=date.fromisoformat(begin).replace(day=1)
+            months=[]
+            while str(first)<=end:
+                months.append(first);first=month_end(first)+DAY
+        elif len(period)==6:
+            months=[datetime.strptime(period,"%Y%m").date()]
+        else:
+            months=[date(int(period),i,1) for i in range(1,13)]
+        ident="_".join((sym,layer,begin,end,run,attempt))
+        manifest=all_assets.get("manifest_"+ident+".csv")
+        if not manifest:continue
+        manifest=dict(manifest,gap_asset=all_assets.get("gaps_"+ident+".csv"))
+        for start in months:
+            if month_end(start)>common.SEAL or begin>str(start) or end<str(month_end(start)):
+                continue
+            units[(start,layer,begin,end,int(run),int(attempt))][freq]=(asset,manifest)
+    selected = defaultdict(dict)
+    for (start,layer,begin,end,run,attempt), freqs in sorted(units.items()):
+        required = {"data"} if layer=="L1" else {"1s","5s","15s","30s","1m"}
+        if required.issubset(freqs):
+            selected[start][layer]=freqs
+    return selected
+
+
+def checked_get(asset, dest, day, expected_sha=None):
+    common.guard(day)
+    url = asset["browser_download_url"]
+    if not url.startswith("https://github.com/"+REPO+"/releases/download/data-v1-"):
+        raise ValueError("unexpected asset origin")
+    with requests.get(url, stream=True, timeout=(15,120)) as response:
+        response.raise_for_status()
+        sha=hashlib.sha256()
+        with dest.open("wb") as target:
+            for chunk in response.iter_content(2**20):
+                target.write(chunk); sha.update(chunk)
+    digest=sha.hexdigest()
+    if expected_sha and digest!=expected_sha:
+        raise ValueError("asset checksum differs")
+    api_sha=asset.get("digest")
+    if api_sha and api_sha!="sha256:"+digest:
+        raise ValueError("GitHub release checksum differs")
+    return digest
+
+
+def archive_days_present(freqs, d, temp, cache):
+    # A year-level L1 file can contain a partial first or last month.
+    _,manifest=next(iter(freqs.values()))
+    item=manifest.get("gap_asset")
+    if item is None:return False
+    name=item["name"]
+    if name not in cache:
+        path=temp/name
+        checked_get(item,path,month_end(d))
+        with path.open(newline="") as src:
+            cache[name]={row["date"] for row in csv.DictReader(src) if row["status"]=="PRESENT" and int(row["rows"])>0}
+    return all(str(d+i*DAY) in cache[name] for i in range(month_end(d).day))
+
+
+def materialize(freqs, d, temp, only=None):
+    files={}
+    manifests={}
+    for freq,(asset,manifest) in freqs.items():
+        if only and freq not in only:
+            continue
+        if manifest['name'] not in manifests:
+            path=temp/manifest['name']
+            checked_get(manifest,path,month_end(d))
+            common.guard(month_end(d))
+            with path.open(newline="") as src:
+                row=next(csv.DictReader(src))
+            common.guard(int(row['last_ts']))
+            manifests[manifest['name']]=dict(zip(json.loads(row['asset_urls']),json.loads(row['sha256']),strict=True))
+        sha=manifests[manifest['name']][asset['browser_download_url']]
+        path=temp/asset['name']
+        checked_get(asset,path,month_end(d),sha)
+        files[freq]=path
+    return files
+
+
+def csv_archive(temp,symbol,kind,period,interval=""):
+    cadence="daily" if len(period)==10 else "monthly"
+    folder = "/".join(x for x in [kind,symbol,interval] if x)
+    fname=f"{symbol}-{interval or kind}-{period}.zip"
+    key=f"data/futures/um/{cadence}/{folder}/{fname}"
+    path=temp/("source_"+kind+".zip")
+    if not common.archive(key,path):
+        return None
+    common.guard(key)
+    import zipfile
+    dest=path.with_suffix(".csv")
+    with zipfile.ZipFile(path) as z, z.open(z.namelist()[0]) as src, dest.open("wb") as target:
+        shutil.copyfileobj(src,target)
+    path.unlink()
+    return dest
+
+
+def frame(con,src,names,dt,table):
+    common.guard(dt)
+    with src.open("rb") as f:
+        header=not f.readline().split(b",")[0].isdigit()
+    columns=",".join(f"'{k}':'{v}'" for k,v in names.items())
+    con.execute(f"create or replace temp table {table} as select * from read_csv(?,header={str(header).lower()},columns={{{columns}}})",[str(src)])
+
+
+KLINE=dict(zip(["ts","open","high","low","close","volume","end_ts","quote","count","buy_qty","buy_quote","ignore"],
+               ["BIGINT"]+["DOUBLE"]*5+["BIGINT","DOUBLE","BIGINT","DOUBLE","DOUBLE","DOUBLE"]))
+AGG={"id":"BIGINT","price":"DOUBLE","qty":"DOUBLE","first_id":"BIGINT","last_id":"BIGINT","ts":"BIGINT","maker":"BOOLEAN"}
+TRADES={"id":"BIGINT","price":"DOUBLE","qty":"DOUBLE","quote":"DOUBLE","ts":"BIGINT","maker":"BOOLEAN"}
+
+
+def freeze(name,symbol,builder):
+    # Reuse the exact sample and exact release asset IDs after a retry.
+    assets=metadata(symbol)
+    if name in assets:
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/name
+            checked_get(assets[name],path,common.SEAL)
+            return json.loads(path.read_text())
+    payload=builder()
+    with tempfile.TemporaryDirectory() as t:
+        path=Path(t)/name
+        path.write_text(json.dumps(payload),encoding="utf-8")
+        common.publish("data-v1-"+symbol,path)
+    return payload
+
+
+def minute_check(symbol):
+    def choose():
+        inv=inventory(symbol)
+        available=[d for d,entry in inv.items() if "L3" in entry]
+        months=sampled(available,3,"minute-"+symbol)
+        if len(months)!=3:
+            raise ValueError(f"only {len(months)} of three full months available")
+        return {"eligible":len(available),"months":{str(d):inv[d]["L3"]["1s"] for d in months}}
+    receipt=freeze("audit_sample_20261202_minute_"+symbol+".json",symbol,choose)
+    inv={date.fromisoformat(k):{"L3":{"1s":v}} for k,v in receipt["months"].items()}
+    months=list(inv)
+    AUDIT.update(symbol=symbol,sampling_frame_months=receipt["eligible"],months=[str(m)[:7] for m in months],months_finished=[])
+    total=bad=0
+    for m in months:
+        with tempfile.TemporaryDirectory() as tmp, duckdb.connect() as con:
+            temp=Path(tmp)
+            path=materialize(inv[m]["L3"],m,temp,{"1s"})["1s"]
+            common.guard(month_end(m))
+            con.execute("create temp table bars as select * from read_parquet(?)",[str(path)])
+            low,high=con.execute("select min(ts),max(ts) from bars").fetchone()
+            common.guard(high)
+            if low<utc_ms(m) or high>=utc_ms(month_end(m)+DAY):
+                raise ValueError("unexpected 1s timestamps")
+            ref=csv_archive(temp,symbol,"klines",str(m)[:7],"1m")
+            if ref is None:
+                raise ValueError("official monthly klines missing")
+            frame(con,ref,KLINE,month_end(m),"official")
+            common.guard(con.execute("select max(end_ts) from official").fetchone()[0])
+            n,b,empty=con.execute("""with reconstructed as (
+              select ts//60000*60000 ts,first(open order by ts) o,max(high) h,min(low) l,
+                last(close order by ts) c,sum(volume) v,count(*) n,count(distinct ts) un from bars group by 1
+              ),joined as (
+                select coalesce(a.ts,b.ts) ts,a.*,b.o,b.h,b.l,b.c,b.v,b.n,b.un
+                from official a full join reconstructed b using(ts)
+              ),carry as (
+                select *,last_value(c ignore nulls) over(order by ts) last_close from joined
+              )
+              select count(*),sum(case when open is null or (n is null and volume!=0)
+               or (n is not null and n!=un) or coalesce(o,last_close) is null
+               or abs(coalesce(o,last_close)-open)>1e-9 or abs(coalesce(h,last_close)-high)>1e-9
+               or abs(coalesce(l,last_close)-low)>1e-9 or abs(coalesce(c,last_close)-close)>1e-9
+               or abs(coalesce(v,0)-volume)>1e-9 then 1 else 0 end),
+               sum(case when n is null then 1 else 0 end) from carry""").fetchone()
+            if not n:
+                raise ValueError("empty official month")
+            total+=n;bad+=b
+            AUDIT['months_finished'].append(dict(month=str(m)[:7],minutes=n,mismatches=b,mismatch_pct=100*b/n,no_trade_minutes=empty))
+    return dict(minutes=total,mismatches=bad,mismatch_pct=100*bad/total,**{"pass":100*bad/total<0.1})
+
+
+def cli(argv=None):
+    if os.environ.get("GITHUB_ACTIONS")!="true":
+        raise RuntimeError("market-data verification must run on a GitHub runner")
+    parser=argparse.ArgumentParser()
+    parser.add_argument("mode",choices=["independent","select","minute"])
+    parser.add_argument("symbol",nargs="?")
+    args=parser.parse_args(argv)
+    symbol=args.symbol or "BTCUSDT"
+    tag="data-v1-"+symbol
+    AUDIT.update(mode=args.mode,repository=REPO,run_id=os.environ.get("GITHUB_RUN_ID"),seal=str(common.SEAL))
+    try:
+        if args.mode=="minute":
+            if symbol not in {"BTCUSDT","ETHUSDT"}:raise ValueError("unexpected official-kline test symbol")
+            AUDIT.update(minute_check(symbol))
+        else:
+            import oracle
+            repo_root=Path(__file__).resolve().parents[1]
+            roles=repo_root/"COIN_ROLES.json"
+            if roles.exists():
+                symbols=list(json.loads(roles.read_text(encoding="utf-8-sig")))
+            else:
+                role_meta=metadata("BTCUSDT")["COIN_ROLES.json"]
+                with tempfile.TemporaryDirectory() as t:
+                    rp=Path(t)/"roles.json"
+                    checked_get(role_meta,rp,common.SEAL)
+                    symbols=list(json.loads(rp.read_text(encoding="utf-8-sig")))
+            if len(symbols)!=30:raise ValueError("sampling frame has fewer or more than 30 symbols")
+            AUDIT.update(oracle.run(symbols,args.mode=="select"))
+        AUDIT["status"]="AGREE" if AUDIT.get("pass") else ("DISAGREE" if AUDIT.get("pass") is False else "SELECTED")
+    except Exception as exc:
+        AUDIT.update(status="INCOMPLETE",reason=f"{type(exc).__name__}: {exc}")
+        import traceback
+        traceback.print_exc()
+    AUDIT["guard_blocked"]=common.BLOCKED
+    fname="check_"+args.mode+"_"+symbol+"_"+os.environ["GITHUB_RUN_ID"]+"_"+os.environ.get("GITHUB_RUN_ATTEMPT","1")+".json"
+    out=Path(fname)
+    out.write_text(json.dumps(AUDIT,indent=2,allow_nan=False),encoding="utf-8")
+    common.publish(tag,out)
+    print(tag+"/"+fname, AUDIT["status"])
+    return 0 if AUDIT["status"] in {"AGREE","SELECTED"} else 1
+
+
+if __name__=="__main__":
+    sys.modules["check"]=sys.modules[__name__]
+    sys.exit(cli())
