@@ -5,6 +5,9 @@ import pandas as pd
 import zipfile, shutil
 import pyarrow.parquet as pq
 
+class AmbiguousFillIDs(ValueError):
+    pass
+
 def expand(key,archive_name,conn,view,schema):
     zpath=Path('output')/(archive_name+'.zip')
     if not archive(key,zpath): raise FileNotFoundError(key)
@@ -61,6 +64,8 @@ def flow(key,day,warm,first,conn,last_close):
     lo,hi=conn.execute('select min(ts),max(ts) from fills').fetchall()[0];guard(int(hi))
     if lo<start or hi>=start+86400000:raise ValueError('raw day mismatch')
     frame=conn.sql('select id,ts,quote from fills order by ts,id').df()
+    if not frame.id.is_unique:
+        raise AmbiguousFillIDs(f'{day}: {len(frame)} source rows, {frame.id.nunique()} distinct trade IDs')
     hist=Path('output/hist')
     limit=day-timedelta(days=30)
     for f in hist.glob('*.parquet'):

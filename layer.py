@@ -5,7 +5,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import duckdb
-from flow import flow,previous
+from flow import flow,previous,AmbiguousFillIDs
 DEPTH_TAIL=None
 
 ROOT=Path('output')
@@ -114,7 +114,14 @@ def main():
         else:
             warm=d<start
             if layer=='L3':
-                data,last_close=flow(key,d,warm,first1,conn,last_close)
+                try:
+                    data,last_close=flow(key,d,warm,first1,conn,last_close)
+                except AmbiguousFillIDs as exc:
+                    bad_history.add(d)
+                    if not warm:gaps.append([str(d),'SOURCE_INTEGRITY_FAILED',0,str(exc)])
+                    last_close=None
+                    d+=timedelta(days=1)
+                    continue
                 for df in data.values():df['history_gap']=int(any(d-timedelta(days=30)<=g<d for g in bad_history))
             else:data=transform(layer,key,d)
             if not warm:
