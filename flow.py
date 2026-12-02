@@ -79,10 +79,10 @@ def flow(key,day,warm,first,conn,last_close):
         fn(ctypes.c_int64(len(values)),ctypes.c_int64(len(ts)),ctypes.c_int64(len(ex_ts)),*vals)
         labels=pd.DataFrame({'id':frame.id,'large':result})
         conn.register('labels',labels)
-        bars=conn.sql("""select ts//1000*1000 as bar,first(price order by ts,id) open,max(price) high,min(price) low,last(price order by ts,id) close,
+        bars=conn.sql("""select ts//1000*1000 as bar,first(price order by ts,id) AS px_open,max(price) AS px_high,min(price) AS px_low,last(price order by ts,id) AS px_close,
           sum(qty) volume,sum(quote) quote_volume,sum(if(maker,0,qty)) taker_buy_volume,sum(if(maker,qty,0)) taker_sell_volume,
           count(*) trade_count,max(quote) largest_single_trade_notional,sum(if(not maker and large=1,quote,0)) large_trade_buy_notional,
-          sum(if(maker and large=1,quote,0)) large_trade_sell_notional from fills join labels using(id) group by 1 order by 1""").df().rename(columns={'bar':'ts'}).set_index('ts')
+          sum(if(maker and large=1,quote,0)) large_trade_sell_notional from fills join labels using(id) group by 1 order by 1""").df().rename(columns={'bar':'ts','px_open':'open','px_high':'high','px_low':'low','px_close':'close'}).set_index('ts')
         conn.unregister('labels')
     frame[['ts','quote']].to_parquet(hist/(str(day)+'_events.parquet'),compression='zstd',index=False)
     countsfile=(hist/(str(day)+'_counts.parquet')).as_posix()
