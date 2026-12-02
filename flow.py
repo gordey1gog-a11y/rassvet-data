@@ -94,12 +94,13 @@ def flow(key,day,warm,first,conn,last_close):
     if lo<start or hi>=start+86400000:raise ValueError('agg day mismatch')
     msgs=conn.sql('select ts//1000*1000 t,count(*) n from messages group by 1').df().set_index('t').n
     aggpath.unlink()
-    if int(msgs[~msgs.index.isin(bars.index)].sum()):raise ValueError('aggregate message without a fill in the same second')
+    message_only=msgs[~msgs.index.isin(bars.index)].rename('aggregated_trade_count').rename_axis('ts').reset_index()
     bars['aggregated_trade_count']=msgs.reindex(bars.index,fill_value=0)
     bars['delta']=bars.taker_buy_volume-bars.taker_sell_volume
     bars['vwap']=bars.quote_volume/bars.volume
     bars['warmup']=int((day-first).days<30)
     out={'1s':bars.reset_index()}
+    if not message_only.empty:out['messages_only']=message_only
     for n in (5,15,30,60):
         ag={c:'sum' for c in bars if c not in ('open','high','low','close','vwap','warmup','largest_single_trade_notional')}
         ag.update(open='first',high='max',low='min',close='last',largest_single_trade_notional='max',warmup='max')
