@@ -63,7 +63,7 @@ def metadata(symbol):
     return by_name
 
 
-def inventory(symbol):
+def inventory(symbol,minute_only=False):
     all_assets = metadata(symbol)
     units = defaultdict(dict)
     counts=defaultdict(int)
@@ -104,7 +104,7 @@ def inventory(symbol):
             units[(start,layer,begin,end,int(run),int(attempt))][freq]=(asset,manifest)
     selected = defaultdict(dict)
     for (start,layer,begin,end,run,attempt), freqs in sorted(units.items()):
-        required = {"data"} if layer=="L1" else {"1s","5s","15s","30s","1m"}
+        required = {"data"} if layer=="L1" else ({"1s"} if minute_only else {"1s","5s","15s","30s","1m"})
         if required.issubset(freqs):
             previous=selected[start].get(layer)
             # Favor a manifested cohort; never mix frequencies from separate attempts.
@@ -244,30 +244,51 @@ def freeze(name,symbol,builder):
 
 
 def minute_check(symbol):
+    from source_minute import complete_months, build_seconds
     def choose():
-        inv=inventory(symbol)
-        available=[d for d,entry in inv.items() if "L3" in entry]
-        months=[]
-        with tempfile.TemporaryDirectory() as t:
-            cache={}
-            for d in sampled(available,len(available),"minute-"+symbol):
-                if archive_days_present(inv[d]["L3"],d,Path(t),cache):
-                    months.append(d)
-                    if len(months)==3:break
-        if len(months)!=3:
-            raise ValueError(f"only {len(months)} of three full months available")
-        return {"eligible":len(available),"months":{str(d):inv[d]["L3"]["1s"] for d in months}}
-    receipt=freeze("audit_sample_20261202_minute_"+symbol+".json",symbol,choose)
-    inv={date.fromisoformat(k):{"L3":{"1s":v}} for k,v in receipt["months"].items()}
-    months=list(inv)
-    AUDIT.update(symbol=symbol,sampling_frame_months=receipt["eligible"],months=[str(m)[:7] for m in months],months_finished=[])
-    total=bad=0
-    for m in months:
+        # Read only archive names and release metadata before freezing the sample.
+        available=complete_months(symbol)
+        old_name="audit_sample_20261202_minute_"+symbol+".json"
+        old=metadata(symbol).get(old_name)
+        if old:
+            with tempfile.TemporaryDirectory() as t:
+                path=Path(t)/"sample.json"
+                checked_get(old,path,common.SEAL)
+                previous=json.loads(path.read_text(encoding="utf-8"))
+            months=[date.fromisoformat(k) for k in previous["months"]]
+            if len(set(months))!=3 or not set(months)<=set(available):
+                raise ValueError("previously frozen three-month sample lacks complete source coverage")
+            snapshots=previous["months"]
+            sampling="preserved earlier frozen sample"
+        else:
+            months=sampled(available,3,"minute-"+symbol)
+            inv=inventory(symbol,minute_only=True)
+            snapshots={str(d):inv.get(d,{}).get("L3",{}).get("1s") for d in months}
+            sampling="seeded hash sample without replacement from complete source months"
+        if len(months)!=3:raise ValueError(f"only {len(months)} of three full months available")
+        return {"eligible":len(available),"eligible_months":[str(m)[:7] for m in available],
+                "selection":sampling,"months":snapshots}
+    receipt=freeze("audit_sample_20261202_source_minute_"+symbol+".json",symbol,choose)
+    months={date.fromisoformat(k):v for k,v in receipt["months"].items()}
+    AUDIT.update(symbol=symbol,sampling_frame_months=receipt["eligible"],
+        sampling_rule=receipt["selection"],months=[str(m)[:7] for m in months],months_finished=[],
+        production_commit=os.environ.get("GITHUB_SHA"),whole_L3_coverage="not evaluated by this minute check")
+    total=bad=0;scope_counts={}
+    for m,snapshot in months.items():
         with tempfile.TemporaryDirectory() as tmp, duckdb.connect() as con:
             temp=Path(tmp)
-            path=materialize(inv[m]["L3"],m,temp,{"1s"})["1s"]
-            common.guard(month_end(m))
-            con.execute("create temp table bars as select * from read_parquet(?)",[str(path)])
+            con.execute("set threads=2");con.execute("set memory_limit='4GB'")
+            con.execute("set temp_directory=?",[str(temp/"spill")])
+            if snapshot:
+                path=materialize({"1s":snapshot},m,temp,{"1s"})["1s"]
+                common.guard(month_end(m))
+                con.execute("create temp table bars as select * from read_parquet(?)",[str(path)])
+                scope="PUBLISHED_PARQUET"
+                details={"published_asset":snapshot[0]["browser_download_url"]}
+            else:
+                scope="RECONSTRUCTED_ONLY"
+                details=build_seconds(con,temp,symbol,m,AUDIT)
+            AUDIT["current_month_scope"]=scope
             low,high=con.execute("select min(ts),max(ts) from bars").fetchone()
             common.guard(high)
             if low<utc_ms(m) or high>=utc_ms(month_end(m)+DAY):
@@ -276,7 +297,12 @@ def minute_check(symbol):
             if ref is None:
                 raise ValueError("official monthly klines missing")
             frame(con,ref,KLINE,month_end(m),"official")
-            common.guard(con.execute("select max(end_ts) from official").fetchone()[0])
+            off_n,unique_n,aligned,first_ts,last_ts=con.execute("select count(*),count(distinct ts),count(*) filter(where ts%60000=0),min(ts),max(end_ts) from official").fetchone()
+            if last_ts is None:raise ValueError("empty official month")
+            common.guard(last_ts)
+            if (off_n!=unique_n or off_n!=aligned or off_n!=month_end(m).day*1440 or
+                first_ts!=utc_ms(m) or last_ts!=utc_ms(month_end(m)+DAY)-1):
+                raise ValueError("official monthly 1m reference has a duplicate, gap or invalid grid")
             n,b,empty=con.execute("""with reconstructed as (
               select ts//60000*60000 ts,first(open order by ts) o,max(high) h,min(low) l,
                 last(close order by ts) c,sum(volume) v,count(*) n,count(distinct ts) un from bars group by 1
@@ -295,8 +321,15 @@ def minute_check(symbol):
             if not n:
                 raise ValueError("empty official month")
             total+=n;bad+=b
-            AUDIT['months_finished'].append(dict(month=str(m)[:7],minutes=n,mismatches=b,mismatch_pct=100*b/n,no_trade_minutes=empty))
-    return dict(minutes=total,mismatches=bad,mismatch_pct=100*bad/total,**{"pass":100*bad/total<0.1})
+            scope_counts.setdefault(scope,[0,0,0])
+            scope_counts[scope][0]+=n;scope_counts[scope][1]+=b;scope_counts[scope][2]+=1
+            AUDIT['months_finished'].append(dict(month=str(m)[:7],minutes=n,mismatches=b,
+                mismatch_pct=100*b/n,no_trade_minutes=empty,scope=scope,**details))
+    scope_summary={k:dict(minutes=n,mismatches=b,months=periods,mismatch_pct=100*b/n,
+        **{"pass":100*b/n<0.1}) for k,(n,b,periods) in scope_counts.items()}
+    return dict(minutes=total,mismatches=bad,mismatch_pct=100*bad/total,by_scope=scope_summary,
+        published_three_month_parity=scope_counts.get("PUBLISHED_PARQUET",[0,0,0])[2]==3 and 100*bad/total<0.1,
+        **{"pass":100*bad/total<0.1})
 
 
 def cli(argv=None):
